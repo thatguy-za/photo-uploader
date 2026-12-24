@@ -38,6 +38,11 @@ let me = null;
 let tab = 'photos';
 let albumPath = '';
 let adminPath = '';           // folder currently open in the admin folder browser
+let adminSection = 'users';   // 'users' | 'folders'
+let adminUser = null;         // id of the user whose page is open
+let adminAdding = false;      // "add user" form shown
+let draft = null;             // unsaved folder access for adminUser
+let openFolders = new Set();  // expanded folders in the access tree
 let queue = [];               // [{file, state: 'wait'|'up'|'done'|'err', msg, note}]
 let sharedFromCache = false;  // queue came from the Android share sheet
 let onQueueChange = null;     // set by the upload view while it is on screen
@@ -91,7 +96,7 @@ function render() {
     <main id="view" class="page ${tab === 'photos' || tab === 'albums' ? 'wide' : ''}"></main>
     <div class="pill" id="pill" hidden></div>
     <nav class="tabs">${tabs.map(([k, ic, l]) => `<button data-tab="${k}" class="${k === tab ? 'on' : ''}">${icon(ic)}${l}</button>`).join('')}</nav>`;
-  root.querySelectorAll('nav.tabs button').forEach((b) => b.onclick = () => { tab = b.dataset.tab; if (tab === 'albums') albumPath = ''; render(); });
+  root.querySelectorAll('nav.tabs button').forEach((b) => b.onclick = () => { tab = b.dataset.tab; if (tab === 'albums') albumPath = ''; if (tab === 'admin') { adminUser = null; adminAdding = false; } render(); });
   $('#b-up').onclick = () => { tab = 'upload'; render(); };
   $('#b-acc').onclick = () => { tab = 'account'; render(); };
   updatePill();
@@ -387,43 +392,29 @@ async function startUploads(target) {
 }
 
 async function viewUpload(el) {
-  const folders = (await api('/api/folders')).filter((f) => f.level === 'upload');
-  if (!folders.length) {
+  const targets = await api('/api/targets'); // every folder this user may upload to
+  if (!targets.length) {
     el.innerHTML = `<h1>Upload</h1><p class="muted">You don't have upload access to any folder yet. Ask the admin.</p>`;
     return;
   }
-  const lastFolder = store.get('folder');
+  const last = store.get('target');
   el.innerHTML = `
     <h1>Upload</h1>
     ${sharedFromCache ? `<div class="banner">📤 ${queue.length} item(s) shared to this app. Pick a folder and tap Upload.</div>` : ''}
     <div class="card">
       <label>Folder</label>
-      <select id="folder">${folders.map((f) => `<option ${f.name === lastFolder ? 'selected' : ''}>${esc(f.name)}</option>`).join('')}</select>
-      <label>Sub-folder</label>
-      <select id="sub"></select>
-      <input type="text" id="newsub" placeholder="New sub-folder name" hidden style="margin-top:8px">
+      <select id="folder">${targets.map((t) => `<option value="${esc(t)}" ${t === last ? 'selected' : ''}>${esc(t.split('/').join(' / '))}</option>`).join('')}</select>
+      <label>New sub-folder inside it (optional)</label>
+      <input type="text" id="newsub" placeholder="Leave empty to upload into the folder above">
     </div>
     <div class="card">
       <label class="btn secondary full" style="margin:0">Choose photos / videos
         <input id="pick" type="file" multiple accept="image/*,video/*,.heic,.heif" hidden>
       </label>
       <div id="q"></div>
-      <p class="err" id="e"></p>
       <button id="go" class="full">Upload</button>
       <p class="muted" style="margin:10px 0 0">HEIC photos are converted to JPG on the server.</p>
     </div>`;
-
-  const fillSub = () => {
-    const f = folders.find((x) => x.name === $('#folder').value);
-    const savedSub = store.get('sub:' + f.name) || '';
-    $('#sub').innerHTML = `<option value="">(top level of ${esc(f.name)})</option>` +
-      f.dirs.map((d) => `<option ${d === savedSub ? 'selected' : ''}>${esc(d)}</option>`).join('') +
-      `<option value="__new">+ New sub-folder…</option>`;
-    $('#newsub').hidden = true;
-  };
-  fillSub();
-  $('#folder').onchange = fillSub;
-  $('#sub').onchange = () => { $('#newsub').hidden = $('#sub').value !== '__new'; };
 
   const drawQueue = () => {
     if (!$('#q')) return;
@@ -444,14 +435,10 @@ async function viewUpload(el) {
   };
 
   $('#go').onclick = () => {
-    const folder = $('#folder').value;
-    let sub = $('#sub').value;
-    if (sub === '__new') sub = $('#newsub').value.trim().replace(/[\/\\]/g, '-');
-    if ($('#sub').value === '__new' && !sub) { $('#e').textContent = 'Enter a name for the new sub-folder'; return; }
-    $('#e').textContent = '';
-    store.set('folder', folder);
-    store.set('sub:' + folder, sub);
-    startUploads(sub ? `${folder}/${sub}` : folder);
+    const sub = $('#newsub').value.trim().replace(/[\/\\]/g, '-');
+    const target = sub ? `${$('#folder').value}/${sub}` : $('#folder').value;
+    store.set('target', target);
+    startUploads(target);
     drawQueue();
   };
 }
@@ -515,111 +502,191 @@ async function viewAccount(el) {
     $('#gen').textContent = 'Replace token';
   };
   if ($('#rev')) $('#rev').onclick = async () => { await api('/api/token', { method: 'DELETE' }); me.hasToken = false; render(); };
-  $('#out').onclick = async () => { await api('/api/logout', { json: {} }); me = null; queue = []; render(); };
+  $('#out').onclick = async () => { await api('/api/logout', { json: {} }); me = null; queue = []; adminUser = null; draft = null; adminSection = 'users'; render(); };
 }
 
 // ---------- admin ----------
+const LEVELS = { none: 'No access', read: 'Read', upload: 'Read & upload' };
+const opts = (list, selected) => list.map(([v, l]) => `<option value="${v}" ${selected === v ? 'selected' : ''}>${esc(l)}</option>`).join('');
+
 async function viewAdmin(el) {
+  if (adminUser !== null) return adminUserPage(el);
+  el.innerHTML = `
+    <div class="seg">${[['users', 'Users'], ['folders', 'Folders']].map(([k, l]) => `<button data-sec="${k}" class="${adminSection === k ? 'on' : ''}">${l}</button>`).join('')}</div>
+    <div id="sec"></div>`;
+  el.querySelectorAll('[data-sec]').forEach((b) => b.onclick = () => { adminSection = b.dataset.sec; render(); });
+  await (adminSection === 'users' ? adminUsers : adminFolders)($('#sec', el));
+}
+
+function accessSummary(u) {
+  if (u.isAdmin) return 'All folders';
+  const granted = Object.keys(u.perms).filter((p) => u.perms[p] !== 'none').sort();
+  if (!granted.length) return 'No folder access';
+  return granted.length <= 2 ? granted.map((p) => p.split('/').join(' / ')).join(', ') : `${granted.length} folders`;
+}
+
+async function adminUsers(el) {
+  const users = await api('/api/admin/users');
+  el.innerHTML = `
+    <div class="list">${users.map((u) => `
+      <button class="userrow" data-id="${u.id}">
+        <span class="avatar">${esc(u.username[0].toUpperCase())}</span>
+        <span class="who"><b>${esc(u.username)}${u.username === me.username ? ' (you)' : ''}</b><small>${esc(accessSummary(u))}</small></span>
+        <span class="type-badge">${u.isAdmin ? 'Admin' : 'Standard'}</span>${icon('right')}
+      </button>`).join('')}</div>
+    <button id="add" class="btn full" ${adminAdding ? 'hidden' : ''}>+ Add user</button>
+    <form id="nu" class="card" ${adminAdding ? '' : 'hidden'}>
+      <h3>New user</h3>
+      <label>Username</label><input type="text" name="username" autocapitalize="none" required>
+      <label>Password (min 8 characters)</label><input type="password" name="password" autocomplete="new-password" required minlength="8">
+      <label>User type</label>
+      <select name="type">${opts([['standard', 'Standard user (choose folders next)'], ['admin', 'Admin (full access, manages users)']], 'standard')}</select>
+      <p class="err" id="ne"></p>
+      <div class="row"><button>Create user</button><button type="button" id="cancel" class="secondary">Cancel</button></div>
+    </form>`;
+  el.querySelectorAll('.userrow').forEach((b) => b.onclick = () => { adminUser = Number(b.dataset.id); draft = null; render(); window.scrollTo(0, 0); });
+  $('#add').onclick = () => { adminAdding = true; render(); };
+  $('#cancel').onclick = () => { adminAdding = false; render(); };
+  $('#nu').onsubmit = async (ev) => {
+    ev.preventDefault();
+    const fd = new FormData(ev.target);
+    try {
+      await api('/api/admin/users', { json: { username: fd.get('username'), password: fd.get('password'), type: fd.get('type') } });
+      adminAdding = false;
+      // Go straight to the new user so their folders can be chosen.
+      const made = (await api('/api/admin/users')).find((u) => u.username === String(fd.get('username')).trim());
+      if (made && !made.isAdmin) { adminUser = made.id; draft = null; }
+      render();
+    } catch (e) { $('#ne').textContent = e.message; }
+  };
+}
+
+async function adminUserPage(el) {
+  const [users, tree] = await Promise.all([api('/api/admin/users'), api('/api/admin/tree')]);
+  const u = users.find((x) => x.id === adminUser);
+  if (!u) { adminUser = null; return render(); }
+  const isOwner = u.id === Math.min(...users.map((x) => x.id)); // can't be demoted or deleted
+  const isSelf = u.username === me.username;
+  const canEdit = !isOwner && !isSelf;
+  const kids = new Map(); // parent path ('' = top) -> child paths
+  for (const p of tree) {
+    const parent = p.slice(0, Math.max(0, p.lastIndexOf('/')));
+    if (!kids.has(parent)) kids.set(parent, []);
+    kids.get(parent).push(p);
+  }
+  if (!draft || draft.id !== u.id) {
+    draft = { id: u.id, perms: { ...u.perms } };
+    openFolders = new Set(); // start with every folder that has its own setting visible
+    for (const p of Object.keys(u.perms)) p.split('/').slice(0, -1).forEach((_, i, a) => openFolders.add(a.slice(0, i + 1).join('/')));
+  }
+
+  el.innerHTML = `
+    <button class="back" id="back">${icon('left')}Users</button>
+    <div class="user-head">
+      <div class="who"><strong>${esc(u.username)}${isSelf ? ' (you)' : ''}</strong>
+        ${isOwner || u.hasToken ? `<span class="sub">${[isOwner ? 'Owner' : '', u.hasToken ? 'API token' : ''].filter(Boolean).join(' · ')}</span>` : ''}</div>
+      ${canEdit
+        ? `<select class="sm" id="type" aria-label="User type">${opts([['standard', 'Standard user'], ['admin', 'Admin']], u.isAdmin ? 'admin' : 'standard')}</select>`
+        : `<span class="type-badge">${u.isAdmin ? 'Admin' : 'Standard user'}</span>`}
+    </div>
+    ${u.isAdmin ? '<div class="card"><p class="muted" style="margin:0">Admins have access to every folder and can manage users.</p></div>' : `
+      <h2>Folder access</h2>
+      <p class="muted">Sub-folders follow their parent unless you set them. Open a folder to set albums inside it.</p>
+      <div class="card tree" id="tree"></div>
+      <button id="save" class="btn full">Save access</button>`}
+    <p class="muted" id="msg"></p>
+    <h2>Account</h2>
+    <div class="row"><button id="pw" class="btn secondary">Reset password</button>
+      ${canEdit ? '<button id="del" class="danger">Delete user</button>' : ''}</div>`;
+
+  const msg = $('#msg', el);
+  const fail = (e) => { msg.textContent = e.message; };
+
+  const row = (p, depth, inherited) => {
+    const own = draft.perms[p];
+    const effective = own ? (own === 'none' ? null : own) : inherited;
+    const children = kids.get(p) || [];
+    const open = openFolders.has(p);
+    const customInside = !open && Object.keys(draft.perms).some((k) => k.startsWith(p + '/'));
+    const name = p.split('/').pop();
+    const choices = depth === 0
+      ? [['', LEVELS.none], ['read', LEVELS.read], ['upload', LEVELS.upload]]
+      : [['', `Inherit (${{ none: 'none', read: 'read', upload: 'upload' }[inherited || 'none']})`], ...Object.entries(LEVELS)];
+    return `<div class="trow" style="padding-left:${depth * 20}px">
+        ${children.length ? `<button class="twist ${open ? 'open' : ''}" data-toggle="${esc(p)}" aria-expanded="${open}" aria-label="Show folders in ${esc(name)}">${icon('right')}</button>` : '<span class="twist"></span>'}
+        <span class="fname">${esc(name)}${customInside ? '<small>has custom sub-folders</small>' : ''}</span>
+        <select class="sm ${effective ? '' : 'off'}" data-perm="${esc(p)}" aria-label="Access to ${esc(p)}">${opts(choices, own || '')}</select>
+      </div>${open ? children.map((c) => row(c, depth + 1, effective)).join('') : ''}`;
+  };
+  const drawTree = () => {
+    const box = $('#tree', el);
+    if (box) box.innerHTML = (kids.get('') || []).map((p) => row(p, 0, null)).join('') || '<p class="muted">Create a folder first (Folders tab).</p>';
+  };
+  drawTree();
+
+  const box = $('#tree', el);
+  if (box) {
+    box.onclick = (ev) => {
+      const p = ev.target.closest('[data-toggle]')?.dataset.toggle;
+      if (p === undefined) return;
+      if (!openFolders.delete(p)) openFolders.add(p);
+      drawTree();
+    };
+    box.onchange = (ev) => {
+      const p = ev.target.dataset.perm;
+      if (p === undefined) return;
+      if (ev.target.value) draft.perms[p] = ev.target.value; else delete draft.perms[p];
+      msg.textContent = 'Unsaved changes';
+      drawTree();
+    };
+    $('#save').onclick = async () => {
+      try { await api(`/api/admin/users/${u.id}/perms`, { method: 'PUT', json: { perms: draft.perms } }); msg.textContent = 'Saved ✓'; }
+      catch (e) { fail(e); }
+    };
+  }
+  $('#back').onclick = () => { adminUser = null; draft = null; render(); };
+  if ($('#type')) $('#type').onchange = async (ev) => {
+    try { await api(`/api/admin/users/${u.id}`, { method: 'PATCH', json: { type: ev.target.value } }); render(); }
+    catch (e) { fail(e); }
+  };
+  $('#pw').onclick = async () => {
+    const password = prompt('New password (min 8 characters):');
+    if (!password) return;
+    try { await api(`/api/admin/users/${u.id}`, { method: 'PATCH', json: { password } }); msg.textContent = 'Password reset ✓'; }
+    catch (e) { fail(e); }
+  };
+  if ($('#del')) $('#del').onclick = async () => {
+    if (!confirm('Delete this user? Their uploaded files are kept.')) return;
+    try { await api(`/api/admin/users/${u.id}`, { method: 'DELETE' }); adminUser = null; render(); }
+    catch (e) { fail(e); }
+  };
+}
+
+async function adminFolders(el) {
   let browse;
   try { browse = await api('/api/admin/browse?path=' + encodeURIComponent(adminPath)); }
   catch { adminPath = ''; browse = await api('/api/admin/browse?path='); } // folder vanished: back to /data
-  const [users, folders] = await Promise.all([api('/api/admin/users'), api('/api/admin/folders')]);
-  const bparts = adminPath.split('/').filter(Boolean);
-  const bcrumbs = [`<a href="#" data-bp="">/data</a>`].concat(
-    bparts.map((p, i) => `<a href="#" data-bp="${esc(bparts.slice(0, i + 1).join('/'))}">${esc(p)}</a>`)).join(' / ');
-  const ownerId = Math.min(...users.map((u) => u.id)); // the first admin: can't be demoted or deleted
+  const parts = adminPath.split('/').filter(Boolean);
+  const crumbs = ['<a href="#" data-bp="">/data</a>'].concat(
+    parts.map((p, i) => `<a href="#" data-bp="${esc(parts.slice(0, i + 1).join('/'))}">${esc(p)}</a>`)).join(' / ');
   el.innerHTML = `
-    <h1>Admin</h1>
-    <h2>Folders</h2>
-    <p class="muted">Browse everything under <code>/data</code>. The folders at the top level are the libraries you give users access to below; mount extra volumes as <code>/data/&lt;name&gt;</code> or create folders here.</p>
+    <p class="muted">Everything under <code>/data</code>. Mount extra volumes as <code>/data/&lt;name&gt;</code> or create folders here, then grant access from a user's page.</p>
     <div class="card">
-      <div class="crumbs" style="padding:0 0 8px">${bcrumbs}</div>
+      <div class="crumbs" style="padding:0 0 8px">${crumbs}</div>
       ${browse.dirs.map((d) => `
-        <div class="item"><a href="#" class="name" data-bp="${esc([...bparts, d.name].join('/'))}">📁 ${esc(d.name)}${bparts.length ? '' : ' <span class="chip">library</span>'}</a>
+        <div class="item"><a href="#" class="name" data-bp="${esc([...parts, d.name].join('/'))}">📁 ${esc(d.name)}</a>
           <span class="muted">${d.folders} folder${d.folders === 1 ? '' : 's'} · ${d.files} file${d.files === 1 ? '' : 's'}</span></div>`).join('')
         || '<p class="muted" style="margin:6px 0">No sub-folders here.</p>'}
       <p class="muted" style="margin:8px 0">${browse.files} file${browse.files === 1 ? '' : 's'} directly in this folder</p>
       <form id="nf" class="row"><input type="text" name="name" placeholder="New folder in ${esc('/data' + (adminPath ? '/' + adminPath : ''))}" required><button>Create</button></form>
       <p class="err" id="fe"></p>
-    </div>
-    <h2>Users</h2>
-    ${users.map((u) => {
-      const isOwner = u.id === ownerId, isSelf = u.username === me.username;
-      const canEdit = !isOwner && !isSelf; // type change / delete
-      return `
-      <div class="card" data-id="${u.id}">
-        <div class="user-head">
-          <div class="who"><strong>${esc(u.username)}${isSelf ? ' (you)' : ''}</strong>
-            ${isOwner || u.hasToken ? `<span class="sub">${[isOwner ? 'Owner' : '', u.hasToken ? 'API token' : ''].filter(Boolean).join(' · ')}</span>` : ''}</div>
-          ${canEdit
-            ? `<select class="sm" data-type aria-label="User type"><option value="standard" ${u.isAdmin ? '' : 'selected'}>Standard user</option><option value="admin" ${u.isAdmin ? 'selected' : ''}>Admin</option></select>`
-            : `<span class="type-badge">${u.isAdmin ? 'Admin' : 'Standard user'}</span>`}
-        </div>
-        ${u.isAdmin ? '<p class="muted" style="margin:0">Full access to every folder, and can manage users.</p>'
-          : folders.length ? `<div class="perm-grid">${folders.map((f) => `
-          <span class="fname">${esc(f)}</span>
-          <select class="sm" data-folder="${esc(f)}" aria-label="Access to ${esc(f)}">
-            ${[['', 'No access'], ['read', 'Read'], ['upload', 'Read & upload']].map(([v, l]) => `<option value="${v}" ${(u.perms[f] || '') === v ? 'selected' : ''}>${l}</option>`).join('')}
-          </select>`).join('')}</div>` : '<p class="muted" style="margin:0">Create a folder first.</p>'}
-        <div class="actions">
-          ${u.isAdmin ? '<span></span>' : '<button data-act="save">Save access</button>'}
-          <span class="more"><button data-act="pw" class="secondary sm">Reset password</button>
-          ${canEdit ? '<button data-act="del" class="danger sm">Delete</button>' : ''}</span></div>
-        <p class="muted msg"></p>
-      </div>`;
-    }).join('')}
-    <h3>Add user</h3>
-    <form id="nu" class="card">
-      <label>Username</label><input type="text" name="username" autocapitalize="none" required>
-      <label>Password (min 8 characters)</label><input type="password" name="password" autocomplete="new-password" required minlength="8">
-      <label>User type</label>
-      <select name="type"><option value="standard">Standard user (choose folder access after)</option><option value="admin">Admin (full access, manages users)</option></select>
-      <p class="err" id="ne"></p><button>Add user</button>
-    </form>`;
-
+    </div>`;
   $('#nf').onsubmit = async (ev) => {
     ev.preventDefault();
     try { await api('/api/admin/folders', { json: { path: adminPath, name: new FormData(ev.target).get('name') } }); render(); }
     catch (e) { $('#fe').textContent = e.message; }
   };
   el.querySelectorAll('[data-bp]').forEach((a) => a.onclick = (ev) => { ev.preventDefault(); adminPath = a.dataset.bp; render(); });
-  $('#nu').onsubmit = async (ev) => {
-    ev.preventDefault();
-    const fd = new FormData(ev.target);
-    try { await api('/api/admin/users', { json: { username: fd.get('username'), password: fd.get('password'), type: fd.get('type') } }); render(); }
-    catch (e) { $('#ne').textContent = e.message; }
-  };
-  el.querySelectorAll('.card[data-id]').forEach((card) => {
-    const id = card.dataset.id, msg = $('.msg', card);
-    card.onchange = async (ev) => {
-      if (!ev.target.matches('select[data-type]')) return;
-      try {
-        await api(`/api/admin/users/${id}`, { method: 'PATCH', json: { type: ev.target.value } });
-        render();
-      } catch (e) { msg.textContent = e.message; }
-    };
-    card.onclick = async (ev) => {
-      const act = ev.target.dataset?.act;
-      if (!act) return;
-      try {
-        if (act === 'save') {
-          const perms = {};
-          card.querySelectorAll('select[data-folder]').forEach((s) => { if (s.value) perms[s.dataset.folder] = s.value; });
-          await api(`/api/admin/users/${id}/perms`, { method: 'PUT', json: { perms } });
-          msg.textContent = 'Saved ✓';
-        } else if (act === 'pw') {
-          const password = prompt('New password (min 8 characters):');
-          if (!password) return;
-          await api(`/api/admin/users/${id}`, { method: 'PATCH', json: { password } });
-          msg.textContent = 'Password reset ✓';
-        } else if (act === 'del') {
-          if (!confirm('Delete this user? Their uploaded files are kept.')) return;
-          await api(`/api/admin/users/${id}`, { method: 'DELETE' });
-          render();
-        }
-      } catch (e) { msg.textContent = e.message; }
-    };
-  });
 }
 
 boot();

@@ -1,4 +1,4 @@
-const SHELL = 'shell-v2';
+const SHELL = 'shell-v3';
 const SHARED = 'shared';
 const ASSETS = ['/', '/app.js', '/style.css', '/manifest.webmanifest', '/icon-192.png'];
 

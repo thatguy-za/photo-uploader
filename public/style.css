@@ -109,21 +109,40 @@ button:disabled { opacity: .45; }
 .bar { height: 4px; background: var(--line); border-radius: 2px; overflow: hidden; margin-top: 6px; }
 .bar > i { display: block; height: 100%; width: 0; background: var(--brand); transition: width .15s; }
 a { color: var(--brand); text-decoration: none; }
-.perm-grid { display: grid; grid-template-columns: 1fr auto; gap: 8px 10px; align-items: center; border-top: 1px solid var(--line); padding-top: 12px; }
-.perm-grid .fname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 select.sm { width: auto; max-width: 100%; padding: 8px 10px; font-size: .9rem; }
 .user-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 12px; }
 .user-head .who { min-width: 0; }
 .user-head strong { display: block; font-weight: 500; font-size: 1.05rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .user-head .sub { color: var(--muted); font-size: .8rem; }
 .type-badge { background: var(--bg); color: var(--muted); border-radius: 999px; padding: 5px 12px; font-size: .8rem; white-space: nowrap; }
-.actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-top: 14px; }
-.actions .more { display: flex; gap: 6px; }
 button.sm { padding: 8px 14px; font-size: .88rem; }
-.msg { margin: 8px 0 0; } .msg:empty { display: none; }
 pre { background: var(--bg); border-radius: 10px; padding: 10px; overflow-x: auto; font-size: .8rem; white-space: pre-wrap; word-break: break-all; }
 .banner { background: color-mix(in srgb, var(--brand) 14%, var(--bg)); border-radius: 12px; padding: 10px 12px; margin: 10px 0; }
 ol { padding-left: 20px; } li { margin: 4px 0; }
 .login { max-width: 380px; margin: 0 auto; padding: 12vh 20px 0; }
 .login .logo { width: 56px; height: 56px; color: var(--brand); margin-bottom: 8px; }
 .login .logo svg { width: 56px; height: 56px; }
+
+/* admin */
+.seg { display: flex; gap: 4px; background: var(--surface); border-radius: 999px; padding: 4px; margin: 8px 0 14px; }
+.seg button { flex: 1; border: 0; background: none; color: var(--muted); border-radius: 999px; padding: 9px; font-weight: 500; cursor: pointer; }
+.seg button.on { background: var(--brand); color: var(--brand-text); }
+.list { background: var(--surface); border-radius: 16px; overflow: hidden; margin: 0 0 14px; }
+.userrow { display: flex; align-items: center; gap: 12px; width: 100%; padding: 12px 14px; border: 0; border-bottom: 1px solid var(--line); background: none; color: var(--text); text-align: left; cursor: pointer; }
+.userrow:last-child { border-bottom: 0; }
+.userrow .who { flex: 1; min-width: 0; }
+.userrow b, .userrow small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.userrow b { font-weight: 500; } .userrow small { color: var(--muted); font-size: .82rem; }
+.userrow svg.i { width: 20px; height: 20px; color: var(--muted); }
+.back { display: flex; align-items: center; gap: 2px; background: none; border: 0; color: var(--brand); padding: 8px 0; cursor: pointer; font-weight: 500; }
+.tree { padding: 4px 12px; }
+.trow { display: flex; align-items: center; gap: 6px; padding: 6px 0; border-bottom: 1px solid var(--line); }
+.trow:last-child { border-bottom: 0; }
+.trow .fname { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.trow .fname small { display: block; color: var(--brand); font-size: .72rem; }
+.trow select.sm { flex: 0 0 auto; width: 10.5rem; max-width: 48%; }
+.trow select.off { color: var(--muted); }
+.card button.twist, .twist { flex: 0 0 28px; width: 28px; height: 32px; padding: 0; border: 0; border-radius: 6px; background: none; color: var(--muted); display: grid; place-items: center; cursor: pointer; }
+.twist svg.i { width: 20px; height: 20px; transition: transform .15s; }
+.twist.open svg.i { transform: rotate(90deg); }
+[hidden] { display: none !important; }

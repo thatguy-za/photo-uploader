@@ -60,10 +60,35 @@ function requireAdmin(req) {
   if (!u.is_admin) throw httpErr(403, 'Admin only');
   return u;
 }
-// 'upload' | 'read' | null  (upload implies read)
-function access(user, folder) {
+// Permissions are rules on folder paths ("Photos", "Photos/Album 1"). The nearest rule at or
+// above a folder wins, so sub-folders inherit unless overridden; 'none' blocks.
+function rulesFor(user) {
+  if (user.is_admin) return new Map();
+  return new Map(db.prepare('SELECT folder, level FROM perms WHERE user_id = ?').all(user.id).map((r) => [r.folder, r.level]));
+}
+// 'upload' | 'read' | null for a folder given as path segments (upload implies read).
+function access(user, segs, rules = rulesFor(user)) {
   if (user.is_admin) return 'upload';
-  return db.prepare('SELECT level FROM perms WHERE user_id = ? AND folder = ?').get(user.id, folder)?.level ?? null;
+  for (let n = segs.length; n > 0; n--) {
+    const level = rules.get(segs.slice(0, n).join('/'));
+    if (level) return level === 'none' ? null : level;
+  }
+  return null;
+}
+// May the folder be opened: readable itself, or on the way to something granted further down.
+function canOpen(user, segs, rules) {
+  if (access(user, segs, rules)) return true;
+  const prefix = segs.join('/') + '/';
+  return [...rules].some(([folder, level]) => level !== 'none' && folder.startsWith(prefix));
+}
+// Predicate for file paths from walk(): is the folder holding this file readable?
+function readable(user, rules) {
+  const memo = new Map();
+  return (p) => {
+    const dir = p.slice(0, p.lastIndexOf('/'));
+    if (!memo.has(dir)) memo.set(dir, access(user, dir.split('/'), rules) !== null);
+    return memo.get(dir);
+  };
 }
 const str = (v, max = 200) => (typeof v === 'string' && v.length <= max ? v : '');
 
@@ -72,6 +97,37 @@ async function subdirs(abs) {
     const ents = await fs.readdir(abs, { withFileTypes: true });
     return ents.filter((e) => e.isDirectory() && !e.name.startsWith('.')).map((e) => e.name).sort((a, b) => a.localeCompare(b));
   } catch { return []; }
+}
+
+// Rules match folder names exactly, so on case-insensitive filesystems refuse a path that only
+// differs in case (or unicode form) from what is on disk. Missing folders are fine.
+const namesCache = new Map();
+async function assertExact(segs) {
+  let dir = DATA;
+  for (const seg of segs) {
+    let hit = namesCache.get(dir);
+    if (!hit || hit.exp < Date.now() || !hit.names.has(seg)) {
+      hit = { names: new Set(await fs.readdir(dir).catch(() => [])), exp: Date.now() + 5000 };
+      namesCache.set(dir, hit);
+    }
+    const next = path.join(dir, seg);
+    if (!hit.names.has(seg)) {
+      if (await fs.stat(next).catch(() => null)) throw httpErr(404, 'Not found');
+      return;
+    }
+    dir = next;
+  }
+}
+
+// Every folder under /data as path segments, depth-first in name order.
+async function folderTree(segs = [], out = []) {
+  for (const name of await subdirs(path.join(DATA, ...segs))) {
+    if (out.length >= 5000) break;
+    const next = [...segs, name];
+    out.push(next);
+    if (next.length < 6) await folderTree(next, out);
+  }
+  return out;
 }
 
 // ---------- login throttle ----------
@@ -163,64 +219,53 @@ app.delete('/api/token', async (req) => {
 });
 
 // ---------- folders / browsing ----------
-async function accessibleFolders(user) {
-  const names = await subdirs(DATA);
-  return names.map((name) => ({ name, level: access(user, name) })).filter((f) => f.level);
+async function topFolders(user, rules) {
+  return (await subdirs(DATA)).filter((name) => canOpen(user, [name], rules));
 }
 
-app.get('/api/folders', async (req) => {
-  const u = requireUser(req);
-  const folders = await accessibleFolders(u);
-  return Promise.all(folders.map(async (f) => ({ ...f, dirs: await subdirs(path.join(DATA, f.name)) })));
-});
-
-// Flat list of writable targets ("Family", "Family/Holiday"): handy for Shortcuts' "Choose from List".
+// Flat list of writable folders ("Family", "Family/Holiday/2024"): upload screen and Shortcut.
 app.get('/api/targets', async (req) => {
   const u = requireUser(req);
-  const out = [];
-  for (const f of await accessibleFolders(u)) {
-    if (f.level !== 'upload') continue;
-    out.push(f.name);
-    for (const d of await subdirs(path.join(DATA, f.name))) out.push(`${f.name}/${d}`);
-  }
-  return out;
+  const rules = rulesFor(u);
+  return (await folderTree()).filter((segs) => access(u, segs, rules) === 'upload').map((segs) => segs.join('/'));
 });
 
 app.get('/api/list', async (req) => {
   const u = requireUser(req);
+  const rules = rulesFor(u);
   const p = resolveRel(DATA, req.query.path);
   if (!p.segs.length) {
-    const dirs = (await accessibleFolders(u)).map((f) => f.name);
-    return { path: '', dirs, info: await dirInfos(dirs, ''), files: [] };
+    const dirs = await topFolders(u, rules);
+    return { path: '', dirs, info: await dirInfos(u, rules, dirs, ''), files: [] };
   }
-  if (!access(u, p.segs[0])) throw httpErr(403, 'No access to that folder');
+  if (!canOpen(u, p.segs, rules)) throw httpErr(403, 'No access to that folder');
+  await assertExact(p.segs);
   let ents;
   try { ents = await fs.readdir(p.abs, { withFileTypes: true }); } catch { throw httpErr(404, 'Not found'); }
-  const dirs = ents.filter((e) => e.isDirectory() && !e.name.startsWith('.')).map((e) => e.name).sort((a, b) => a.localeCompare(b));
+  const dirs = ents.filter((e) => e.isDirectory() && !e.name.startsWith('.') && canOpen(u, [...p.segs, e.name], rules))
+    .map((e) => e.name).sort((a, b) => a.localeCompare(b));
   const files = [];
-  for (const e of ents) {
-    if (!e.isFile() || e.name.startsWith('.')) continue;
-    const st = await fs.stat(path.join(p.abs, e.name));
-    files.push({ name: e.name, size: st.size, mtime: st.mtimeMs, k: kindOf(e.name) });
+  if (access(u, p.segs, rules)) {
+    for (const e of ents) {
+      if (!e.isFile() || e.name.startsWith('.')) continue;
+      const st = await fs.stat(path.join(p.abs, e.name));
+      files.push({ name: e.name, size: st.size, mtime: st.mtimeMs, k: kindOf(e.name) });
+    }
   }
   files.sort((a, b) => b.mtime - a.mtime);
-  return { path: p.segs.join('/'), dirs, info: await dirInfos(dirs, p.segs.join('/')), files: files.slice(0, 5000) };
+  const rel = p.segs.join('/');
+  return { path: rel, dirs, info: await dirInfos(u, rules, dirs, rel), files: files.slice(0, 5000) };
 });
 
-// Authenticated, permission-checked file serving (range requests, caching headers via @fastify/static).
-await app.register(async (f) => {
-  f.addHook('onRequest', async (req) => {
-    const u = requireUser(req);
-    let rel;
-    try { rel = decodeURIComponent(req.url.split('?')[0].replace(/^\/files\/?/, '')); } catch { throw httpErr(400, 'Bad path'); }
-    const p = resolveRel(DATA, rel);
-    if (!p.segs.length || !access(u, p.segs[0])) throw httpErr(403, 'No access');
-  });
-  f.register(fstatic, {
-    root: DATA, prefix: '/files/', dotfiles: 'deny', index: false, list: false,
-    decorateReply: false, cacheControl: false,
-  });
-});
+// Throws unless `p` is an existing file in a folder the user can read. Returns its stat.
+async function checkFile(user, p) {
+  const dir = p.segs.slice(0, -1);
+  if (!dir.length || !access(user, dir)) throw httpErr(403, 'No access');
+  await assertExact(dir);
+  const st = await fs.stat(p.abs).catch(() => null);
+  if (!st?.isFile()) throw httpErr(404, 'Not found');
+  return st;
+}
 
 // Cache policy: user files are private + cacheable; API and app shell are revalidated.
 app.addHook('onSend', async (req, reply) => {
@@ -274,6 +319,23 @@ async function reserveName(dir, name) {
     catch (e) { if (e.code !== 'EEXIST') throw e; }
   }
   throw httpErr(500, 'Could not find a free filename');
+}
+
+// Extension from the file's magic bytes ('' if unrecognised).
+async function sniffExt(file) {
+  const fh = await fs.open(file, 'r');
+  const b = Buffer.alloc(12);
+  try { await fh.read(b, 0, 12, 0); } finally { await fh.close(); }
+  const hex = b.toString('hex');
+  if (hex.startsWith('ffd8ff')) return '.jpg';
+  if (hex.startsWith('89504e47')) return '.png';
+  if (hex.startsWith('47494638')) return '.gif';
+  if (b.toString('latin1', 0, 4) === 'RIFF' && b.toString('latin1', 8, 12) === 'WEBP') return '.webp';
+  if (b.toString('latin1', 4, 8) !== 'ftyp') return '';
+  const brand = b.toString('latin1', 8, 12);
+  if (/^(heic|heix|hevc|heim|heis|mif1|msf1)$/.test(brand)) return '.heic';
+  if (brand === 'avif') return '.avif';
+  return brand === 'qt  ' ? '.mov' : '.mp4';
 }
 
 // Replace an uploaded HEIC with a JPEG next to it. Throws if conversion fails (caller keeps the HEIC).
@@ -330,9 +392,7 @@ async function makeThumb(src, kind, size, dest) {
 app.get('/api/thumb', async (req, reply) => {
   const u = requireUser(req);
   const p = resolveRel(DATA, req.query.path);
-  if (p.segs.length < 2 || !access(u, p.segs[0])) throw httpErr(403, 'No access');
-  const st = await fs.stat(p.abs).catch(() => null);
-  if (!st?.isFile()) throw httpErr(404, 'Not found');
+  const st = await checkFile(u, p);
   const kind = kindOf(p.segs.at(-1));
   if (kind !== 'i' && kind !== 'h') throw httpErr(415, 'No thumbnail for this file type');
   const size = req.query.size === 'l' ? 1600 : 360;
@@ -365,35 +425,42 @@ async function walk(abs, rel, out, depth = 0) {
 
 // Album cover = newest image anywhere inside the folder; count = photos + videos. Cached briefly.
 const infoCache = new Map();
-async function dirInfo(rel) {
+async function folderItems(rel) {
   const hit = infoCache.get(rel);
-  if (hit && hit.exp > Date.now()) return hit.v;
+  if (hit && hit.exp > Date.now()) return hit.items;
   const items = [];
   await walk(path.join(DATA, rel), rel, items);
-  const v = {
-    cover: items.filter((x) => x.k === 'i' || x.k === 'h').sort((a, b) => b.t - a.t)[0]?.p ?? null,
-    count: items.filter((x) => x.k !== 'o').length,
-  };
-  infoCache.set(rel, { v, exp: Date.now() + 60000 });
-  return v;
+  items.sort((a, b) => b.t - a.t);
+  infoCache.set(rel, { items, exp: Date.now() + 60000 });
+  return items;
 }
-async function dirInfos(names, parent) {
+async function dirInfos(user, rules, names, parent) {
+  const can = readable(user, rules);
   const out = {};
-  await Promise.all(names.map(async (n) => { out[n] = await dirInfo(parent ? `${parent}/${n}` : n); }));
+  await Promise.all(names.map(async (n) => {
+    const items = (await folderItems(parent ? `${parent}/${n}` : n)).filter((x) => can(x.p));
+    out[n] = {
+      cover: items.find((x) => x.k === 'i' || x.k === 'h')?.p ?? null,
+      count: items.filter((x) => x.k !== 'o').length,
+    };
+  }));
   return out;
 }
 
 app.get('/api/timeline', async (req) => {
   const u = requireUser(req);
+  const rules = rulesFor(u);
   const p = resolveRel(DATA, req.query.path);
-  const items = [];
+  let items = [];
   if (!p.segs.length) {
-    for (const f of await accessibleFolders(u)) await walk(path.join(DATA, f.name), f.name, items);
+    for (const name of await topFolders(u, rules)) await walk(path.join(DATA, name), name, items);
   } else {
-    if (!access(u, p.segs[0])) throw httpErr(403, 'No access to that folder');
+    if (!canOpen(u, p.segs, rules)) throw httpErr(403, 'No access to that folder');
+    await assertExact(p.segs);
     await walk(p.abs, p.segs.join('/'), items);
   }
-  items.sort((a, b) => b.t - a.t);
+  const can = readable(u, rules);
+  items = items.filter((x) => can(x.p)).sort((a, b) => b.t - a.t);
   return { items: items.slice(0, 100000) };
 });
 
@@ -422,16 +489,27 @@ app.post('/api/upload', async (req) => {
   const u = requireUser(req);
   const p = resolveRel(DATA, req.query.folder);
   if (p.segs.length < 1) throw httpErr(400, 'Choose a folder to upload to');
-  if (p.segs.length > 3) throw httpErr(400, 'Folder is nested too deeply');
-  if (access(u, p.segs[0]) !== 'upload') throw httpErr(403, 'You do not have upload permission for that folder');
+  if (p.segs.length > 7) throw httpErr(400, 'Folder is nested too deeply');
+  if (access(u, p.segs) !== 'upload') throw httpErr(403, 'You do not have upload permission for that folder');
   // The top-level folder must already exist (only the admin / the mount creates those).
   const top = await fs.stat(path.join(DATA, p.segs[0])).catch(() => null);
   if (!top?.isDirectory()) throw httpErr(404, 'Folder not found');
+  await assertExact(p.segs);
   await fs.mkdir(p.abs, { recursive: true });
   const saved = [];
   const clientMs = Number(req.query.mtime) || 0;
   const store = async (stream, filename) => {
     let out = await writeUnique(p.abs, sanitizeName(filename), stream);
+    // iOS Shortcuts often sends names without an extension: without one the file is
+    // hidden from the gallery and HEIC isn't converted, so take it from the content.
+    if (!path.extname(out.name)) {
+      const ext = await sniffExt(path.join(p.abs, out.name));
+      if (ext) {
+        const named = await reserveName(p.abs, out.name + ext);
+        await fs.rename(path.join(p.abs, out.name), path.join(p.abs, named));
+        out = { ...out, name: named };
+      }
+    }
     if (kindOf(out.name) === 'h') {
       try { out = await convertHeic(p.abs, out.name); }
       catch (e) { req.log.warn(e); out.warning = 'HEIC could not be converted; original kept'; }
@@ -526,15 +604,18 @@ app.put('/api/admin/users/:id/perms', async (req) => {
     db.prepare('DELETE FROM perms WHERE user_id = ?').run(u.id);
     const ins = db.prepare('INSERT INTO perms (user_id, folder, level) VALUES (?, ?, ?)');
     for (const [folder, level] of Object.entries(perms)) {
-      if (!validFolderName(folder) || !['read', 'upload'].includes(level)) continue;
-      ins.run(u.id, folder, level);
+      if (!['none', 'read', 'upload'].includes(level)) continue;
+      const segs = String(folder).split('/').filter(Boolean);
+      if (!segs.length || segs.length > 6 || segs.some((x) => x.startsWith('.') || /[\\\0]/.test(x))) continue;
+      if (level === 'none' && segs.length === 1) continue; // top level: no rule already means no access
+      ins.run(u.id, segs.join('/'), level);
     }
     db.exec('COMMIT');
   } catch (e) { db.exec('ROLLBACK'); throw e; }
   return { ok: true };
 });
 
-app.get('/api/admin/folders', async (req) => { requireAdmin(req); return subdirs(DATA); });
+app.get('/api/admin/tree', async (req) => { requireAdmin(req); return (await folderTree()).map((segs) => segs.join('/')); });
 
 // Folder browser: sub-folders of any directory under /data, with a rough size hint for each.
 app.get('/api/admin/browse', async (req) => {
@@ -572,6 +653,14 @@ app.post('/api/admin/folders', async (req) => {
 // ---------- static PWA ----------
 await app.register(fstatic, { root: PUBLIC, cacheControl: false, index: false });
 app.get('/', (req, reply) => reply.sendFile('index.html'));
+
+// Permission-checked file serving. Exactly the checked path is sent (range requests supported).
+app.get('/files/*', async (req, reply) => {
+  const u = requireUser(req);
+  const p = resolveRel(DATA, req.params['*']);
+  await checkFile(u, p);
+  return reply.sendFile(p.segs.join('/'), DATA);
+});
 
 app.setNotFoundHandler((req, reply) => {
   if (req.url.startsWith('/api/') || req.url.startsWith('/files/')) return reply.code(404).send({ message: 'Not found' });

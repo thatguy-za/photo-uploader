@@ -3,7 +3,7 @@
 A tiny self-hosted server (Node 24, SQLite, ~4 dependencies) with an installable PWA for uploading full-resolution photos and videos into folders on your server.
 
 - **Admin**: the first person to register on a fresh install becomes the admin (the *owner*), so open the site and create your account straight after starting the container. The admin manages users and per-folder permissions. When adding a user the admin picks the type: **Standard** (folder access chosen per folder) or **Admin** (full access, can manage users). The owner can't be demoted or deleted, and nobody can demote or delete themselves, so there is always an admin. Standard users never see the admin UI.
-- **Permissions** per user, per folder: *No access*, *Read*, or *Read & upload*.
+- **Permissions** per user, on any folder or sub-folder: *No access*, *Read*, or *Read & upload*. Sub-folders inherit from their parent unless set; someone granted only `Photos/Album 1` can open `Photos` to reach it but sees nothing else in it.
 - **Gallery**: a Google Photos / Immich-style timeline grouped by day, an Albums view over your folders, and a full-screen viewer (swipe / arrow keys, download original). Users only see folders they have access to.
 - **Uploads** keep the original full-resolution file. The user picks the folder, and optionally a sub-folder (or creates one). Name clashes become `IMG_1.jpg`, `IMG_1 (1).jpg`; nothing is overwritten.
 - **HEIC → JPG**: uploaded `.heic`/`.heif` files are converted to JPEG on the server (quality 92, EXIF and rotation kept) and the HEIC is discarded. If conversion ever fails, the HEIC is kept and the uploader is told.
